@@ -1,10 +1,7 @@
 //! Buffer messages to sort and aggregate them
 //! once we received all of them from the servers.
 
-use std::{
-    cmp::Ordering,
-    collections::{HashSet, VecDeque},
-};
+use std::collections::{HashSet, VecDeque};
 
 use crate::{
     frontend::router::parser::{
@@ -13,17 +10,17 @@ use crate::{
     },
     net::{
         Decoder,
-        messages::{DataRow, FromBytes, Message, Protocol, ToBytes, Vector},
+        messages::{DataRow, FromBytes, Message, Protocol, ToBytes},
     },
 };
-
-use pgdog_postgres_types::Datum;
 
 use super::Aggregates;
 
 pub(crate) mod having;
+mod sort_key;
 
 use having::HavingInputs;
+use sort_key::SortKey;
 
 /// Sort and aggregate rows received from multiple shards.
 #[derive(Default, Debug, Clone)]
@@ -81,56 +78,21 @@ impl Buffer {
             };
         }
 
-        // Sort rows.
-        let order_by = move |a: &DataRow, b: &DataRow| -> Ordering {
-            cols.iter()
-                .filter_map(|col| {
-                    let index = col.index();
-                    let asc = col.asc();
-                    let nulls_first = col.nulls_first();
-                    let index = index?;
-                    let left = a.get_column(index, decoder);
-                    let right = b.get_column(index, decoder);
+        // Without any columns to compare, rows stay in the order we received them.
+        cols.retain(|col| col.index().is_some());
+        if cols.is_empty() {
+            return;
+        }
 
-                    match (left, right) {
-                        (Ok(Some(left)), Ok(Some(right))) => {
-                            // Handle the special vector case.
-                            if let OrderBy::AscVectorL2(_, vector) = col {
-                                let left: Option<Vector> = left.value.try_into().ok();
-                                let right: Option<Vector> = right.value.try_into().ok();
+        // Decode the columns once per row instead of twice per comparison.
+        let mut rows: Vec<_> = std::mem::take(&mut self.buffer)
+            .into_iter()
+            .map(|row| (SortKey::row(&row, &cols, decoder), row))
+            .collect();
 
-                                if let (Some(left), Some(right)) = (left, right) {
-                                    let left = left.distance_l2(vector);
-                                    let right = right.distance_l2(vector);
+        rows.sort_by(|(left, _), (right, _)| SortKey::cmp_rows(left, right, &cols));
 
-                                    left.partial_cmp(&right)
-                                } else {
-                                    Some(Ordering::Equal)
-                                }
-                            } else {
-                                let null = if nulls_first {
-                                    Ordering::Less
-                                } else {
-                                    Ordering::Greater
-                                };
-                                match (&left.value, &right.value) {
-                                    (Datum::Null, Datum::Null) => Some(Ordering::Equal),
-                                    (Datum::Null, _) => Some(null),
-                                    (_, Datum::Null) => Some(null.reverse()),
-                                    (a, b) if asc => a.partial_cmp(b),
-                                    (a, b) => b.partial_cmp(a),
-                                }
-                            }
-                        }
-
-                        _ => Some(Ordering::Equal),
-                    }
-                })
-                .reduce(Ordering::then)
-                .unwrap_or(Ordering::Equal)
-        };
-
-        self.buffer.make_contiguous().sort_by(order_by);
+        self.buffer = rows.into_iter().map(|(_, row)| row).collect();
     }
 
     /// Execute aggregate functions.
@@ -308,6 +270,98 @@ mod test {
         }
 
         assert_eq!(i, 26);
+    }
+
+    fn sorted_text(field: Field, order_by: &[OrderBy], values: &[&str]) -> Vec<String> {
+        let mut buf = Buffer::default();
+        let decoder = Decoder::from(RowDescription::new(&[field]));
+
+        for value in values {
+            let mut dr = DataRow::new();
+            dr.add(*value);
+            buf.add(dr.message()).unwrap();
+        }
+
+        buf.sort(order_by, &decoder);
+        buf.buffer
+            .iter()
+            .map(|row| row.get_text(0).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_sort_buffer_numeric_larger_than_decimal() {
+        // More than 28 digits, can't be decoded into a decimal.
+        let huge = format!("5{}", "0".repeat(40));
+        let negative = format!("-{huge}");
+        // Rounded to the same decimal.
+        let long = "1.00000000000000000000000000000000000001";
+        let longer = "1.00000000000000000000000000000000000002";
+
+        let values = [&huge, "7", longer, &negative, "NaN", "-3", long];
+        let sorted = [&negative, "-3", long, longer, "7", &huge, "NaN"];
+
+        assert_eq!(
+            sorted_text(
+                Field::numeric("value"),
+                &[OrderBy::Asc(1, Nulls::Default)],
+                &values
+            ),
+            sorted
+        );
+
+        let mut reversed = sorted;
+        reversed.reverse();
+        assert_eq!(
+            sorted_text(
+                Field::numeric("value"),
+                &[OrderBy::Desc(1, Nulls::Default)],
+                &values
+            ),
+            reversed
+        );
+    }
+
+    #[test]
+    fn test_sort_buffer_undecodable() {
+        // Values we can't decode don't affect the order of values we can.
+        assert_eq!(
+            sorted_text(
+                Field::bigint("value"),
+                &[OrderBy::Asc(1, Nulls::Default)],
+                &["5", "x", "1", "b", "3", "x", "2"]
+            ),
+            ["1", "2", "3", "5", "b", "x", "x"]
+        );
+    }
+
+    #[test]
+    fn test_sort_buffer_is_stable() {
+        let mut buf = Buffer::default();
+        let decoder = Decoder::from(RowDescription::new(&[
+            Field::bigint("key"),
+            Field::bigint("position"),
+        ]));
+
+        for position in 0..100_i64 {
+            let mut dr = DataRow::new();
+            dr.add(position % 3).add(position);
+            buf.add(dr.message()).unwrap();
+        }
+
+        buf.sort(&[OrderBy::Desc(1, Nulls::Default)], &decoder);
+
+        let rows: Vec<_> = buf
+            .buffer
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<i64>(0, Format::Text).unwrap(),
+                    row.get::<i64>(1, Format::Text).unwrap(),
+                )
+            })
+            .collect();
+        assert!(rows.is_sorted_by_key(|(key, position)| (-key, *position)));
     }
 
     fn sorted_with_nulls(order_by: OrderBy) -> Vec<Option<i64>> {
