@@ -19,9 +19,13 @@ pub(crate) struct CsvStream {
     /// Temporary buffer for the record.
     #[debug(skip)]
     record: Vec<u8>,
+    /// Number of bytes of the current record written to the record buffer.
+    record_len: usize,
     /// Temporary buffer for indices for the fields in a record.
     #[debug(skip)]
     ends: Vec<usize>,
+    /// Number of fields of the current record written to the indices buffer.
+    ends_len: usize,
     /// CSV reader.
     #[debug(skip)]
     reader: Reader,
@@ -52,7 +56,9 @@ impl CsvStream {
         Self {
             buffer: Vec::new(),
             record: vec![0u8; RECORD_BUFFER],
+            record_len: 0,
             ends: vec![0usize; ENDS_BUFFER],
+            ends_len: 0,
             reader: Self::reader(delimiter, format),
             read: 0,
             null_string: null_string.to_owned(),
@@ -88,38 +94,47 @@ impl CsvStream {
 
     /// Fetch a record from the stream. This mutates the inner buffer,
     /// so you can only fetch the record once.
+    ///
+    /// The parser keeps its state between calls, so a record split between
+    /// multiple writes is never read more than once.
     pub(crate) fn record(&mut self) -> Result<Option<Record>, super::Error> {
         loop {
+            // The parser interprets empty input as the end of the stream.
+            if self.read == self.buffer.len() {
+                self.buffer.clear();
+                self.read = 0;
+                return Ok(None);
+            }
+
             let (result, read, written, ends) = self.reader.read_record(
                 &self.buffer[self.read..],
-                &mut self.record,
-                &mut self.ends,
+                &mut self.record[self.record_len..],
+                &mut self.ends[self.ends_len..],
             );
+
+            self.read += read;
+            self.record_len += written;
+            self.ends_len += ends;
 
             match result {
                 ReadRecordResult::OutputFull => {
-                    self.record.resize(self.buffer.len() * 2 + 1, 0u8);
-                    self.reader = Self::reader(self.delimiter, self.format);
+                    self.record.resize(self.record.len() * 2, 0u8);
                 }
 
-                // Data incomplete.
-                ReadRecordResult::InputEmpty | ReadRecordResult::End => {
-                    self.buffer = Vec::from(&self.buffer[self.read..]);
-                    self.read = 0;
-                    self.reader = Self::reader(self.delimiter, self.format);
-                    return Ok(None);
-                }
+                // Data incomplete. All input has been consumed and the loop
+                // will clear the buffer.
+                ReadRecordResult::InputEmpty | ReadRecordResult::End => (),
 
                 ReadRecordResult::Record => {
                     let record = Record::new(
-                        &self.record[..written],
-                        &self.ends[..ends],
+                        &self.record[..self.record_len],
+                        &self.ends[..self.ends_len],
                         self.delimiter,
                         self.format,
                         &self.null_string,
                     );
-                    self.read += read;
-                    self.record.fill(0u8);
+                    self.record_len = 0;
+                    self.ends_len = 0;
 
                     if self.headers && self.headers_record.is_none() {
                         self.headers_record = Some(record);
@@ -368,5 +383,93 @@ mod test {
             text_result, "\"United States\"",
             "TEXT format preserves quotes"
         );
+    }
+
+    fn read_chunked(data: &[u8], chunk: usize, format: CopyFormat) -> Vec<Vec<String>> {
+        let delimiter = if format == CopyFormat::Csv { ',' } else { '\t' };
+        let mut stream = CsvStream::new(delimiter, false, format, "\\N");
+        let mut rows = vec![];
+
+        for chunk in data.chunks(chunk) {
+            stream.write(chunk);
+            for record in stream.records() {
+                let record = record.unwrap();
+                rows.push(
+                    (0..record.len())
+                        .map(|field| record.get(field).unwrap().to_string())
+                        .collect(),
+                );
+            }
+        }
+
+        rows
+    }
+
+    #[test]
+    fn test_csv_stream_any_chunk_size() {
+        let csv = "1,\"quoted, \"\"value\"\"\nnew line\",three\r\n2,,\u{1F600}\n\n3,\"\",end\n";
+        let expected = vec![
+            vec!["1", "quoted, \"value\"\nnew line", "three"],
+            vec!["2", "", "\u{1F600}"],
+            vec!["3", "", "end"],
+        ];
+
+        for chunk in 1..=csv.len() {
+            assert_eq!(
+                read_chunked(csv.as_bytes(), chunk, CopyFormat::Csv),
+                expected,
+                "chunk size {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_text_stream_any_chunk_size() {
+        let text = "1\t\"not quoted\t\\N\n2\tvalue\tend\n";
+        let expected = vec![vec!["1", "\"not quoted", "\\N"], vec!["2", "value", "end"]];
+
+        for chunk in 1..=text.len() {
+            assert_eq!(
+                read_chunked(text.as_bytes(), chunk, CopyFormat::Text),
+                expected,
+                "chunk size {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_csv_stream_large_record_then_small() {
+        let large = "a".repeat(RECORD_BUFFER * 10 + 7);
+        let csv = format!("0,{large}\n1,small\n2,{large}\n3,tiny\n");
+        let expected = vec![
+            vec!["0", large.as_str()],
+            vec!["1", "small"],
+            vec!["2", large.as_str()],
+            vec!["3", "tiny"],
+        ];
+
+        for chunk in [1, 100, RECORD_BUFFER, 8192, csv.len()] {
+            assert_eq!(
+                read_chunked(csv.as_bytes(), chunk, CopyFormat::Csv),
+                expected,
+                "chunk size {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_csv_stream_consumes_input() {
+        let mut stream = CsvStream::new(',', false, CopyFormat::Csv, "\\N");
+
+        // Incomplete record is moved out of the input buffer.
+        stream.write(b"1,incomplete");
+        assert!(stream.record().unwrap().is_none());
+        assert!(stream.record().unwrap().is_none());
+        assert!(stream.buffer.is_empty());
+
+        stream.write(b" record\n");
+        let record = stream.record().unwrap().unwrap();
+        assert_eq!(record.get(1), Some("incomplete record"));
+        assert!(stream.record().unwrap().is_none());
     }
 }

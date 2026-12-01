@@ -4,13 +4,15 @@ use super::{super::Error, header::Header, tuple::Tuple};
 pub(crate) struct BinaryStream {
     header: Option<Header>,
     buffer: Vec<u8>,
+    /// Number of bytes in the buffer already read.
+    read: usize,
 }
 
 impl std::fmt::Debug for BinaryStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BinaryStream")
             .field("header", &self.header)
-            .field("buffer", &self.buffer.len())
+            .field("buffer", &(self.buffer.len() - self.read))
             .finish()
     }
 }
@@ -23,12 +25,16 @@ impl BinaryStream {
     pub(crate) fn tuple(&mut self) -> Result<Option<Tuple>, Error> {
         loop {
             if let Some(header) = &self.header {
-                match Tuple::read(header, &mut self.buffer.as_slice()) {
+                match Tuple::read(header, &mut &self.buffer[self.read..]) {
                     Some(tuple) => {
-                        self.buffer = Vec::from(&self.buffer[tuple.bytes_read(header)..]);
+                        self.read += tuple.bytes_read(header);
                         return Ok(Some(tuple));
                     }
                     _ => {
+                        // Only move the incomplete tuple, once
+                        // all complete ones have been read.
+                        self.buffer.drain(..self.read);
+                        self.read = 0;
                         return Ok(None);
                     }
                 }
@@ -49,9 +55,9 @@ impl BinaryStream {
         if self.header.is_some() {
             Ok(self.header.as_ref())
         } else {
-            let header = Header::read(&mut self.buffer.as_slice())?;
+            let header = Header::read(&mut &self.buffer[self.read..])?;
             if let Some(header) = header {
-                self.buffer = Vec::from(&self.buffer[header.bytes_read()..]);
+                self.read += header.bytes_read();
                 self.header = Some(header);
                 Ok(self.header.as_ref())
             } else {
@@ -230,5 +236,33 @@ mod test {
 
         // No more data
         assert!(stream.tuple().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_binary_stream_any_chunk_size() {
+        let values: Vec<Vec<u8>> = (0..10).map(|i| vec![i as u8; i * 3]).collect();
+        let mut data = make_binary_header();
+        for value in &values {
+            data.extend(make_tuple(&[value, b"end"]));
+        }
+        data.extend(make_terminator());
+
+        for chunk in 1..=data.len() {
+            let mut stream = BinaryStream::default();
+            let mut tuples = vec![];
+
+            for chunk in data.chunks(chunk) {
+                stream.write(chunk);
+                tuples.extend(stream.tuples().map(|tuple| tuple.unwrap()));
+            }
+
+            assert_eq!(tuples.len(), values.len() + 1, "chunk size {chunk}");
+            for (tuple, value) in tuples.iter().zip(&values) {
+                assert_column_eq(tuple.first().unwrap(), value);
+                assert_column_eq(tuple.get(1).unwrap(), b"end");
+            }
+            assert!(tuples.last().unwrap().end());
+            assert!(stream.buffer.is_empty());
+        }
     }
 }
