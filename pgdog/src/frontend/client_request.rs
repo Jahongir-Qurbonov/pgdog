@@ -43,6 +43,9 @@ pub(crate) struct ClientRequest {
     pub(crate) last_parse: Option<Parse>,
     /// How many parameters the client wrote in the unnamed prepared statement
     pub(crate) anonymous_client_params: Option<u16>,
+    /// Number of bytes in buffered CopyData messages, updated as they are
+    /// received. Adding them up for each message is quadratic.
+    pub(in crate::frontend) copy_data_len: usize,
 }
 
 impl MemoryUsage for ClientRequest {
@@ -72,6 +75,7 @@ impl ClientRequest {
             comment_spans: CommentSpans::default(),
             last_parse: None,
             anonymous_client_params: None,
+            copy_data_len: 0,
         }
     }
 
@@ -87,6 +91,9 @@ impl ClientRequest {
             } else {
                 self.last_parse = None;
             }
+        }
+        if let ProtocolMessage::CopyData(ref copy_data) = message {
+            self.copy_data_len += copy_data.len();
         }
         self.messages.push(message);
     }
@@ -104,6 +111,7 @@ impl ClientRequest {
         }
 
         self.messages.clear();
+        self.copy_data_len = 0;
         self.route = None;
         self.ast = None;
     }
@@ -117,6 +125,7 @@ impl ClientRequest {
             .position(|message| message.code() == 'S')
             .unwrap_or(self.messages.len());
         self.messages.drain(..discard);
+        self.copy_data_len = 0;
 
         // Don't replay Parse in a failed transaction.
         self.last_parse = None;
@@ -135,7 +144,7 @@ impl ClientRequest {
 
             // CopyData (F)
             // Flush data to backend if we've buffered 4K.
-            if message.code() == 'd' && self.total_message_len() >= 4096 {
+            if message.code() == 'd' && self.copy_data_len >= 4096 {
                 return true;
             }
 
@@ -264,6 +273,7 @@ impl ClientRequest {
             comment_spans: CommentSpans::default(),
             last_parse: None,
             anonymous_client_params: self.anonymous_client_params,
+            copy_data_len: 0,
         }
     }
 
@@ -451,6 +461,7 @@ impl From<Vec<ProtocolMessage>> for ClientRequest {
             comment_spans: CommentSpans::default(),
             last_parse: None,
             anonymous_client_params: None,
+            copy_data_len: 0,
         }
     }
 }
@@ -460,6 +471,31 @@ mod test {
     use crate::net::{Describe, Execute, Parse, Query, Sync};
 
     use super::*;
+
+    #[test]
+    fn test_copy_data_is_buffered() {
+        let copy_data = |len: usize| ProtocolMessage::from(CopyData::new(&vec![b'x'; len]));
+        let mut req = ClientRequest::default();
+
+        for _ in 0..2 {
+            for _ in 0..1023 {
+                req.push(copy_data(4));
+                assert!(!req.is_complete());
+            }
+            req.push(copy_data(4));
+            assert!(req.is_complete());
+            req.clear();
+        }
+
+        // Large messages are not buffered.
+        req.push(copy_data(4096));
+        assert!(req.is_complete());
+
+        // Discarded with the rest of the request.
+        assert!(req.discard_until_sync());
+        req.push(copy_data(4095));
+        assert!(!req.is_complete());
+    }
 
     #[test]
     fn test_request_splice() {

@@ -12,6 +12,7 @@ use crate::net::messages::{BackendKeyData, BackendPid, FrontendPid};
 use fnv::FnvHashSet;
 use pgdog_config::Role;
 use pgdog_stats::RoleSpecificConfig;
+use tokio::sync::oneshot::Sender;
 use tokio::time::Instant;
 
 use super::{Config, Error, Pool, Request, Stats, Taken, Waiter, lsn_monitor::ReplicaLag};
@@ -30,6 +31,8 @@ pub(super) struct Inner {
     pub(super) config: Config,
     /// Number of clients waiting for a connection.
     pub(super) waiting: VecDeque<Waiter>,
+    /// Ticket given to the next client waiting for a connection.
+    next_ticket: u64,
     /// Pool is online and available to clients.
     pub(super) online: bool,
     /// Pool is paused.
@@ -82,6 +85,7 @@ impl Inner {
             cancelled: Default::default(),
             config,
             waiting: VecDeque::new(),
+            next_ticket: 0,
             online: false,
             paused: false,
             min_disabled: false,
@@ -315,16 +319,37 @@ impl Inner {
         None
     }
 
+    /// Put the client at the end of the line.
+    fn push_waiter(&mut self, request: Request, tx: Sender<Result<Box<Server>, Error>>) -> u64 {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.waiting.push_back(Waiter {
+            request,
+            tx,
+            ticket,
+        });
+
+        ticket
+    }
+
     /// Register a waiter and assign available connections under the same lock.
-    pub(super) fn add_waiter(&mut self, waiter: Waiter, now: Instant) -> Result<(), Error> {
-        self.waiting.push_back(waiter);
+    ///
+    /// Returns the ticket used to remove the waiter from the queue.
+    pub(super) fn add_waiter(
+        &mut self,
+        request: Request,
+        tx: Sender<Result<Box<Server>, Error>>,
+        now: Instant,
+    ) -> Result<u64, Error> {
+        let ticket = self.push_waiter(request, tx);
+
         while !self.waiting.is_empty() {
             let Some(conn) = self.take_idle() else {
                 break;
             };
             self.put(conn, now);
         }
-        Ok(())
+        Ok(ticket)
     }
 
     /// Place connection back into the pool
@@ -493,21 +518,14 @@ impl Inner {
     ///
     /// This happens if the waiter timed out, e.g. checkout timeout,
     /// or the caller got cancelled.
-    pub(super) fn remove_waiter(&mut self, id: FrontendPid) {
-        if let Some(waiter) = self.waiting.pop_front()
-            && waiter.request.id != id
+    pub(super) fn remove_waiter(&mut self, ticket: u64) {
+        // Waiters are only added to the back of the queue
+        // so it's always sorted by ticket.
+        if let Ok(position) = self
+            .waiting
+            .binary_search_by_key(&ticket, |waiter| waiter.ticket)
         {
-            // Put me back.
-            self.waiting.push_front(waiter);
-
-            // Slow search, but we should be somewhere towards the front
-            // if the runtime is doing scheduling correctly.
-            for (i, waiter) in self.waiting.iter().enumerate() {
-                if waiter.request.id == id {
-                    self.waiting.remove(i);
-                    break;
-                }
-            }
+            self.waiting.remove(position);
         }
     }
 
@@ -690,10 +708,7 @@ mod test {
         inner.config.max = 5;
         inner.config.min = 1;
 
-        inner.waiting.push_back(Waiter {
-            request: Request::default(),
-            tx: channel().0,
-        });
+        inner.push_waiter(Request::default(), channel().0);
 
         assert_eq!(inner.idle(), 0);
         assert!(matches!(
@@ -983,10 +998,7 @@ mod test {
         let (tx, mut rx) = channel();
         let waiter_request = Request::default();
 
-        inner.waiting.push_back(Waiter {
-            request: waiter_request,
-            tx,
-        });
+        inner.push_waiter(waiter_request, tx);
 
         let server = Box::new(Server::default());
         inner.put(server, Instant::now());
@@ -1029,31 +1041,29 @@ mod test {
     #[test]
     fn test_remove_waiter() {
         let mut inner = Inner::default();
-        let (tx1, _) = channel();
-        let (tx2, _) = channel();
-        let (tx3, _) = channel();
+        let tickets: Vec<_> = (0..5)
+            .map(|_| inner.push_waiter(Request::default(), channel().0))
+            .collect();
+        let waiting = |inner: &Inner| -> Vec<_> {
+            inner.waiting.iter().map(|waiter| waiter.ticket).collect()
+        };
 
-        let req1 = Request::default();
-        let req2 = Request::default();
-        let req3 = Request::default();
-        let target_id = req2.id;
+        // Middle, back and front of the line.
+        inner.remove_waiter(tickets[2]);
+        assert_eq!(waiting(&inner), [0, 1, 3, 4]);
+        inner.remove_waiter(tickets[4]);
+        assert_eq!(waiting(&inner), [0, 1, 3]);
+        inner.remove_waiter(tickets[0]);
+        assert_eq!(waiting(&inner), [1, 3]);
 
-        inner.waiting.push_back(Waiter {
-            request: req1,
-            tx: tx1,
-        });
-        inner.waiting.push_back(Waiter {
-            request: req2,
-            tx: tx2,
-        });
-        inner.waiting.push_back(Waiter {
-            request: req3,
-            tx: tx3,
-        });
+        // Already removed.
+        inner.remove_waiter(tickets[2]);
+        assert_eq!(waiting(&inner), [1, 3]);
 
-        assert_eq!(inner.waiting.len(), 3);
-        inner.remove_waiter(target_id);
-        assert_eq!(inner.waiting.len(), 2);
+        // Tickets are not reused.
+        let ticket = inner.push_waiter(Request::default(), channel().0);
+        assert!(!tickets.contains(&ticket));
+        assert_eq!(waiting(&inner), [1, 3, ticket]);
     }
 
     #[test]
@@ -1062,14 +1072,8 @@ mod test {
         let (tx1, mut rx1) = channel();
         let (tx2, mut rx2) = channel();
 
-        inner.waiting.push_back(Waiter {
-            request: Request::default(),
-            tx: tx1,
-        });
-        inner.waiting.push_back(Waiter {
-            request: Request::default(),
-            tx: tx2,
-        });
+        inner.push_waiter(Request::default(), tx1);
+        inner.push_waiter(Request::default(), tx2);
 
         assert_eq!(inner.waiting.len(), 2);
         inner.close_waiters(Error::CheckoutTimeout);
@@ -1102,10 +1106,7 @@ mod test {
         );
 
         // Add a waiting client
-        inner.waiting.push_back(Waiter {
-            request: Request::default(),
-            tx: channel().0,
-        });
+        inner.push_waiter(Request::default(), channel().0);
 
         assert!(inner.total() > inner.min()); // Above minimum
         assert!(inner.total() < inner.max()); // Below maximum
@@ -1163,18 +1164,9 @@ mod test {
         let req3 = Request::default();
 
         // Add three waiters to the queue
-        inner.waiting.push_back(Waiter {
-            request: req1,
-            tx: tx1,
-        });
-        inner.waiting.push_back(Waiter {
-            request: req2,
-            tx: tx2,
-        });
-        inner.waiting.push_back(Waiter {
-            request: req3,
-            tx: tx3,
-        });
+        inner.push_waiter(req1, tx1);
+        inner.push_waiter(req2, tx2);
+        inner.push_waiter(req3, tx3);
 
         // Drop the first two receivers to simulate cancelled waiters
         drop(_rx1);
@@ -1204,14 +1196,8 @@ mod test {
         let req1 = Request::default();
         let req2 = Request::default();
 
-        inner.waiting.push_back(Waiter {
-            request: req1,
-            tx: tx1,
-        });
-        inner.waiting.push_back(Waiter {
-            request: req2,
-            tx: tx2,
-        });
+        inner.push_waiter(req1, tx1);
+        inner.push_waiter(req2, tx2);
 
         // Drop all receivers
         drop(_rx1);

@@ -7,7 +7,7 @@ use tracing::error;
 pub(super) struct Waiting {
     pool: Pool,
     rx: Receiver<Result<Box<Server>, Error>>,
-    request: Request,
+    ticket: u64,
     waiting: bool,
 }
 
@@ -17,7 +17,7 @@ impl Drop for Waiting {
             return;
         }
 
-        self.pool.lock().remove_waiter(self.request.id);
+        self.pool.lock().remove_waiter(self.ticket);
 
         // Verify if the server was actually sent in by the pool,
         // but we haven't read it yet. That should prevent issues
@@ -39,7 +39,7 @@ impl Waiting {
         let request = *request;
         let (tx, rx) = channel();
 
-        let full = {
+        let (ticket, full) = {
             let mut guard = pool.lock();
             if !guard.online {
                 return Err(Error::Offline);
@@ -51,8 +51,8 @@ impl Waiting {
             }
             // Recheck availability while registering, since cancellation may
             // have completed after get_internal's first checkout attempt.
-            guard.add_waiter(Waiter { request, tx }, request.created_at)?;
-            guard.full()
+            let ticket = guard.add_waiter(request, tx, request.created_at)?;
+            (ticket, guard.full())
         };
 
         // Tell maintenance we are in line waiting for a connection.
@@ -63,7 +63,7 @@ impl Waiting {
         Ok(Self {
             pool,
             rx,
-            request,
+            ticket,
             waiting: true,
         })
     }
@@ -98,6 +98,8 @@ impl Waiting {
 pub(super) struct Waiter {
     pub(super) request: Request,
     pub(super) tx: Sender<Result<Box<Server>, Error>>,
+    /// Position in line, always increasing.
+    pub(super) ticket: u64,
 }
 
 #[cfg(test)]

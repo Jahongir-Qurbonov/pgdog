@@ -114,6 +114,8 @@ impl Pools {
 
         let general = &crate::config::config().config.general;
 
+        let idle_in_transaction = backend::stats::idle_in_transaction();
+
         for (user, cluster) in databases().all() {
             for (shard_num, shard) in cluster.shards().iter().enumerate() {
                 for (role, ban, pool) in shard.pools_with_roles_and_bans() {
@@ -363,7 +365,11 @@ impl Pools {
 
                     total_sv_xact_idle.push(Measurement {
                         labels: labels.clone(),
-                        measurement: backend::stats::idle_in_transaction(&pool).into(),
+                        measurement: idle_in_transaction
+                            .get(&pool.id())
+                            .copied()
+                            .unwrap_or_default()
+                            .into(),
                     });
 
                     total_auth_attempts.push(Measurement {

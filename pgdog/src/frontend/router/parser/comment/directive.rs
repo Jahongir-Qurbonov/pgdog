@@ -9,6 +9,9 @@ use crate::frontend::router::sharding::{ShardOrLookup, lookup::shard_for_bare_ke
 use super::super::Error;
 use super::super::Shard;
 
+/// All directives start with this.
+const DIRECTIVE_PREFIX: &str = "pgdog_";
+
 pub(super) static SHARD: Lazy<Regex> =
     Lazy::new(|| Regex::new(r#"pgdog_shard: *([0-9]+)"#).unwrap());
 pub(super) static SHARDING_KEY: Lazy<Regex> = Lazy::new(|| {
@@ -29,6 +32,7 @@ pub(super) fn get_matched_value<'a>(caps: &'a regex::Captures<'a>) -> Option<&'a
         .map(|m| m.as_str())
 }
 
+#[derive(Default)]
 pub(crate) struct Directive {
     pub(crate) shard_or_lookup: Option<ShardOrLookup>,
     pub(crate) role: Option<Role>,
@@ -41,6 +45,11 @@ pub(super) fn shard_role_from_comment(
     comment: &str,
     schema: &ShardingSchema,
 ) -> Result<Directive, Error> {
+    // Most comments, e.g. sqlcommenter, don't have any directives.
+    if !comment.contains(DIRECTIVE_PREFIX) {
+        return Ok(Directive::default());
+    }
+
     let mut role = None;
     let mut label = None;
     let lsn = LSN

@@ -19,6 +19,10 @@ use crate::{net::ErrorResponse, util::time::deadline};
 use parking_lot::RwLock;
 use pgdog_config::prepared_statements::PreparedStatementsConfig;
 
+mod pending_parses;
+
+use pending_parses::PendingParses;
+
 use super::{Error, Oids};
 use super::{
     protocol::{ProtocolState, state::Action},
@@ -101,7 +105,7 @@ pub(crate) struct PreparedStatements {
     local_cache: LruCache<String, LocalStatement, LruHasher>,
     state: ProtocolState,
     // Prepared statements being prepared now on the connection.
-    parses: VecDeque<String>,
+    parses: PendingParses,
     // Statement names of every statement Describe sent (to match each ParameterDescription to its statement)
     parameter_describes: VecDeque<String>,
     config: PreparedStatementsConfig,
@@ -126,7 +130,7 @@ impl PreparedStatements {
             global_cache: frontend::PreparedStatements::global(),
             local_cache: LruCache::unbounded_with_hasher(Default::default()),
             state: ProtocolState::default(),
-            parses: VecDeque::new(),
+            parses: PendingParses::default(),
             parameter_describes: VecDeque::new(),
             config: PreparedStatementsConfig::default(),
             memory_used: 0,
@@ -183,7 +187,7 @@ impl PreparedStatements {
                                 self.state.add_ignore('3');
                             }
                             self.state.add_ignore('1');
-                            self.parses.push_back(bind.statement().to_string());
+                            self.parses.push_back(bind.statement());
                             self.state.add('2');
                             if self.config.level.rewrite_anonymous() {
                                 message.anonymize();
@@ -226,7 +230,7 @@ impl PreparedStatements {
                                 self.state.add_ignore('3');
                             }
                             self.state.add_ignore('1');
-                            self.parses.push_back(describe.statement().to_string());
+                            self.parses.push_back(describe.statement());
                             self.state.add(ExecutionCode::DescriptionOrNothing); // t
                             self.state.add(ExecutionCode::DescriptionOrNothing); // T
 
@@ -286,7 +290,7 @@ impl PreparedStatements {
                         self.state.add_simulated(ParseComplete.message());
                         return Ok(HandleResult::Drop);
                     } else {
-                        self.parses.push_back(parse.name().to_string());
+                        self.parses.push_back(parse.name());
                     }
                     // The client is sending named prepared statements,
                     // but we're in ExtendedAnonymous mode so we rewrite
@@ -336,7 +340,7 @@ impl PreparedStatements {
                     );
                     return Ok(HandleResult::Drop);
                 } else {
-                    self.parses.push_back(prepare.name().to_owned());
+                    self.parses.push_back(prepare.name());
                     self.state.add(ExecutionCode::ReadyForQuery);
                 }
             }
@@ -354,7 +358,7 @@ impl PreparedStatements {
                         self.state.add_ignore(ExecutionCode::CommandComplete); // (the Prepare)
                         self.state.add_ignore(ExecutionCode::ReadyForQuery);
 
-                        self.parses.push_back(name.to_owned());
+                        self.parses.push_back(name);
 
                         // This will do Close => Prepare
                         return Ok(HandleResult::PrependProtocolMessage(
@@ -364,7 +368,7 @@ impl PreparedStatements {
                         return Ok(HandleResult::Drop);
                     }
                 } else {
-                    self.parses.push_back(prepare.name().to_string());
+                    self.parses.push_back(prepare.name());
                     self.state.add_ignore('C');
 
                     // Prepare turns into a Simple Query ('Q') so it expects a regular RFQ back.
@@ -422,11 +426,8 @@ impl PreparedStatements {
             // means we're repreparing the statement right now, so
             // drop from cache first and let it be readded later on ParseComplete
             '3' if matches!(action, Action::Ignore) => {
-                // ok, pop_front -> push_front just to avoid borrowing issues
-                // and not to copy the name just to remove by name
-                if let Some(name) = self.parses.pop_front() {
+                if let Some(name) = self.parses.front() {
                     self.remove(&name);
-                    self.parses.push_front(name);
                 }
             }
 
@@ -484,7 +485,7 @@ impl PreparedStatements {
     /// to run something before actual client's requests
     fn check_prepared(&mut self, name: &str) -> Result<Option<Prepare>, Error> {
         // Ignore if we already have a Parse in progress.
-        if self.parses.iter().any(|s| s == name) {
+        if self.parses.contains(name) {
             return Ok(None);
         }
 
