@@ -46,6 +46,7 @@ impl Command for ShowPools {
             Field::bool("schema_admin"),
         ]);
         let mut messages = vec![rd.message()];
+        let idle_in_transaction = backend::stats::idle_in_transaction();
         for (user, cluster) in databases().all() {
             for (shard_num, shard) in cluster.shards().iter().enumerate() {
                 for (role, ban, pool) in shard.pools_with_roles_and_bans() {
@@ -53,7 +54,10 @@ impl Command for ShowPools {
                     let state = pool.state();
                     let maxwait = state.maxwait.as_secs() as i64;
                     let maxwait_us = state.maxwait.subsec_micros() as i64;
-                    let idle_in_transaction = backend::stats::idle_in_transaction(&pool);
+                    let idle_in_transaction = idle_in_transaction
+                        .get(&pool.id())
+                        .copied()
+                        .unwrap_or_default();
 
                     row.add(pool.id() as i64)
                         .add(user.database.as_str())

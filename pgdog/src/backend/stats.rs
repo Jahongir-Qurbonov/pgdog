@@ -11,7 +11,7 @@ pub(crate) use pgdog_stats::server::Counts;
 use tokio::time::Instant;
 
 use crate::{
-    backend::{Pool, pool::stats::MemoryStats},
+    backend::pool::stats::MemoryStats,
     config::Memory,
     frontend::router::parser::{StatementType, TableChange},
     net::{
@@ -31,16 +31,25 @@ pub(crate) fn stats() -> Vec<ConnectedServer> {
     STATS.read().values().map(|v| v.lock().clone()).collect()
 }
 
-/// Get idle-in-transaction server connections for connection pool.
-pub(crate) fn idle_in_transaction(pool: &Pool) -> usize {
-    STATS
-        .read()
-        .values()
-        .filter(|stat| {
+/// Get the number of idle-in-transaction server connections
+/// for each connection pool, by its ID.
+///
+/// This checks all server connections, so call it once for all pools.
+pub(crate) fn idle_in_transaction() -> HashMap<u64, usize> {
+    let mut pools = HashMap::default();
+
+    for stat in STATS.read().values() {
+        let (pool_id, state) = {
             let guard = stat.lock();
-            guard.stats.pool_id == pool.id() && guard.stats.state == State::IdleInTransaction
-        })
-        .count()
+            (guard.stats.pool_id, guard.stats.state)
+        };
+
+        if state == State::IdleInTransaction {
+            *pools.entry(pool_id).or_default() += 1;
+        }
+    }
+
+    pools
 }
 
 #[derive(Clone, Debug, Copy, Default)]
