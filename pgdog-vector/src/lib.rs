@@ -138,19 +138,28 @@ impl Centroids<'_> {
     /// Find the shards with the closest centroids,
     /// according to the number of probes.
     pub fn shard(&self, vector: &Vector, shards: usize, probes: usize) -> Vec<usize> {
-        let mut selected = vec![];
-        let mut centroids = self.centroids.iter().enumerate().collect::<Vec<_>>();
-        centroids.sort_by(|(_, a), (_, b)| {
-            a.distance_l2(vector)
-                .partial_cmp(&b.distance_l2(vector))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        let centroids = centroids.into_iter().take(probes);
-        for (i, _) in centroids {
-            selected.push(i % shards);
+        let probes = probes.min(self.centroids.len());
+        if probes == 0 {
+            return vec![];
         }
 
-        selected
+        // Calculate the distance to each centroid only once.
+        let mut distances: Vec<_> = self
+            .centroids
+            .iter()
+            .enumerate()
+            .map(|(i, centroid)| (Float(centroid.distance_l2(vector)), i))
+            .collect();
+
+        // Equally distant centroids are ordered by their index.
+        // Only the closest ones need to be sorted.
+        if probes < distances.len() {
+            distances.select_nth_unstable(probes - 1);
+            distances.truncate(probes);
+        }
+        distances.sort_unstable();
+
+        distances.into_iter().map(|(_, i)| i % shards).collect()
     }
 }
 

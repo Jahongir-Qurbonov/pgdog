@@ -20,13 +20,77 @@ impl ListShards {
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct RangeShards {
     mapping: Vec<ShardedMappingRange>,
+    /// Positions of ranges in the mapping, ordered by their start.
+    /// Only set if all ranges can be searched this way.
+    sorted: Option<Vec<usize>>,
 }
 
 impl RangeShards {
+    fn new(mapping: Vec<ShardedMappingRange>) -> Self {
+        Self {
+            sorted: Self::sort(&mapping),
+            mapping,
+        }
+    }
+
+    /// Sort ranges, making sure they can be binary searched: they can't overlap
+    /// and have to be of the same data type. Otherwise, the first
+    /// range that matches a value wins.
+    fn sort(mapping: &[ShardedMappingRange]) -> Option<Vec<usize>> {
+        let compare = |left: &FlexibleType, right: &FlexibleType| match left {
+            FlexibleType::Integer(left) => {
+                compare_flexible_type(&FlexibleTypeRef::Integer(*left), right)
+            }
+            FlexibleType::Uuid(left) => compare_flexible_type(&FlexibleTypeRef::Uuid(left), right),
+            FlexibleType::String(left) => {
+                compare_flexible_type(&FlexibleTypeRef::String(left), right)
+            }
+        };
+
+        let mut sorted: Vec<usize> = (0..mapping.len()).collect();
+        sorted.sort_by(
+            |left, right| match (&mapping[*left].start, &mapping[*right].start) {
+                (Some(left), Some(right)) => compare(left, right).unwrap_or(Ordering::Equal),
+                (left, right) => left.is_some().cmp(&right.is_some()),
+            },
+        );
+
+        // Each range has to start where the previous one
+        // ends or after. This also makes sure all data types are the same.
+        let ordered = |left: &FlexibleType, right: &FlexibleType| {
+            compare(left, right).is_some_and(|ordering| ordering.is_le())
+        };
+
+        let valid =
+            sorted.iter().all(
+                |range| match (&mapping[*range].start, &mapping[*range].end) {
+                    (Some(start), Some(end)) => ordered(start, end),
+                    _ => true,
+                },
+            ) && sorted.windows(2).all(|ranges| {
+                match (&mapping[ranges[0]].end, &mapping[ranges[1]].start) {
+                    (Some(end), Some(start)) => ordered(end, start),
+                    _ => false,
+                }
+            });
+
+        valid.then_some(sorted)
+    }
+
     fn shard(&self, value: &FlexibleTypeRef<'_>) -> Option<usize> {
-        self.mapping
-            .iter()
-            .find_map(|range| range_shard(range, value))
+        let Some(sorted) = &self.sorted else {
+            return self
+                .mapping
+                .iter()
+                .find_map(|range| range_shard(range, value));
+        };
+
+        // Find the last range that starts at or before the value.
+        let after =
+            sorted.partition_point(|range| range_starts_before(&self.mapping[*range], value));
+        let range = sorted.get(after.checked_sub(1)?)?;
+
+        range_shard(&self.mapping[*range], value)
     }
 }
 
@@ -42,11 +106,9 @@ pub(crate) fn compare_flexible_type(
     }
 }
 
-pub(crate) fn range_shard(
-    range: &ShardedMappingRange,
-    value: &FlexibleTypeRef<'_>,
-) -> Option<usize> {
-    let after_start = range
+/// The range starts at or before the value.
+fn range_starts_before(range: &ShardedMappingRange, value: &FlexibleTypeRef<'_>) -> bool {
+    range
         .start
         .as_ref()
         .map(|start| {
@@ -55,7 +117,14 @@ pub(crate) fn range_shard(
                 Some(Ordering::Greater) | Some(Ordering::Equal)
             )
         })
-        .unwrap_or(true);
+        .unwrap_or(true)
+}
+
+pub(crate) fn range_shard(
+    range: &ShardedMappingRange,
+    value: &FlexibleTypeRef<'_>,
+) -> Option<usize> {
+    let after_start = range_starts_before(range, value);
 
     let before_end = range
         .end
@@ -101,7 +170,7 @@ impl Mapping {
         if !list.is_empty() || !range.is_empty() || default.is_some() {
             Some(Self {
                 list: ListShards { mapping: list },
-                range: RangeShards { mapping: range },
+                range: RangeShards::new(range),
                 default,
             })
         } else {
@@ -656,6 +725,102 @@ mod tests {
             assert_eq!(shard_int(&m, 200), Some(9)); // end of last range → default
             assert_eq!(shard_int(&m, 999), Some(9));
             assert_eq!(shard_int(&m, -1), Some(9)); // below first range start → default
+        }
+    }
+
+    mod range_search {
+        use super::*;
+
+        /// Reference implementation: first match wins.
+        fn linear(m: &Mapping, value: &FlexibleTypeRef<'_>) -> Option<usize> {
+            m.range
+                .mapping
+                .iter()
+                .find_map(|range| range_shard(range, value))
+        }
+
+        fn ranges(configs: Vec<ShardedMappingConfig>) -> Mapping {
+            Mapping::new(configs).unwrap()
+        }
+
+        #[test]
+        fn uses_binary_search() {
+            for configs in [
+                vec![range(Some(0), Some(10), 0)],
+                // Out of order, with a gap.
+                vec![
+                    range(Some(30), None, 2),
+                    range(None, Some(0), 0),
+                    range(Some(0), Some(20), 1),
+                ],
+                // Empty range.
+                vec![
+                    range(Some(0), Some(5), 0),
+                    range(Some(5), Some(5), 1),
+                    range(Some(5), Some(9), 2),
+                ],
+                vec![str_range(Some("m"), None, 1), str_range(None, Some("m"), 0)],
+            ] {
+                let m = ranges(configs);
+                assert!(m.range.sorted.is_some(), "{m:?}");
+
+                for value in -10..50 {
+                    let value = FlexibleTypeRef::Integer(value);
+                    assert_eq!(m.range.shard(&value), linear(&m, &value));
+                }
+                for value in ["", "a", "lzz", "m", "ma", "z"] {
+                    let value = FlexibleTypeRef::String(value);
+                    assert_eq!(m.range.shard(&value), linear(&m, &value));
+                }
+            }
+        }
+
+        #[test]
+        fn falls_back_to_first_match() {
+            for configs in [
+                // Overlapping.
+                vec![range(Some(0), Some(10), 0), range(Some(5), Some(15), 1)],
+                vec![range(Some(5), Some(15), 1), range(Some(0), Some(10), 0)],
+                vec![range(None, None, 0), range(Some(5), Some(15), 1)],
+                vec![range(Some(0), None, 0), range(Some(5), Some(15), 1)],
+                vec![range(None, Some(3), 0), range(None, Some(15), 1)],
+                // Inverted.
+                vec![range(Some(10), Some(0), 0), range(Some(10), Some(15), 1)],
+                // Different data types.
+                vec![
+                    range(Some(0), Some(10), 0),
+                    str_range(Some("a"), Some("z"), 1),
+                ],
+            ] {
+                let m = ranges(configs);
+                assert!(m.range.sorted.is_none(), "{m:?}");
+
+                for value in -10..50 {
+                    let value = FlexibleTypeRef::Integer(value);
+                    assert_eq!(m.range.shard(&value), linear(&m, &value));
+                }
+                for value in ["", "a", "m", "z"] {
+                    let value = FlexibleTypeRef::String(value);
+                    assert_eq!(m.range.shard(&value), linear(&m, &value));
+                }
+            }
+        }
+
+        #[test]
+        fn many_ranges() {
+            // Every other range, in reverse.
+            let m = ranges(
+                (0..1000)
+                    .rev()
+                    .map(|i| range(Some(i * 20), Some(i * 20 + 10), i as usize))
+                    .collect(),
+            );
+            assert!(m.range.sorted.is_some());
+
+            for value in -5..20_020 {
+                let value = FlexibleTypeRef::Integer(value);
+                assert_eq!(m.range.shard(&value), linear(&m, &value));
+            }
         }
     }
 }

@@ -12,9 +12,60 @@ use crate::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+/// Don't index tables if there are fewer than this
+/// many of them: checking each one is just as fast.
+const MIN_INDEXED_TABLES: usize = 16;
+
+/// Find tables that can match a table name without checking all of them.
+#[derive(Default, Debug)]
+struct TablesIndex {
+    /// Positions of tables that match by name only.
+    by_name: HashMap<String, Vec<usize>>,
+    /// Positions of tables that match any table or by prefix.
+    other: Vec<usize>,
+    /// Positions of tables that match any table, by column name.
+    nameless: HashMap<String, usize>,
+}
+
+impl TablesIndex {
+    fn new(tables: &[ShardedTable]) -> Option<Self> {
+        if tables.len() < MIN_INDEXED_TABLES {
+            return None;
+        }
+
+        let mut index = Self::default();
+
+        for (position, table) in tables.iter().enumerate() {
+            match &table.name {
+                Some(name) if !table.prefix => index
+                    .by_name
+                    .entry(name.clone())
+                    .or_default()
+                    .push(position),
+                Some(_) => index.other.push(position),
+                None => {
+                    index.other.push(position);
+                    index
+                        .nameless
+                        .entry(table.column.clone())
+                        .or_insert(position);
+                }
+            }
+        }
+
+        Some(index)
+    }
+
+    fn by_name(&self, name: &str) -> &[usize] {
+        self.by_name.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
 #[derive(Default, Debug)]
 struct Inner {
     tables: Vec<ShardedTable>,
+    /// Only set if there are many tables.
+    index: Option<TablesIndex>,
     omnisharded: HashMap<String, bool>, // Name <-> sticky routing
     /// This is set only if we have the same sharding scheme
     /// across all tables, i.e., 3 tables with the same data type
@@ -138,6 +189,7 @@ impl ShardedTables {
 
         Self {
             inner: Arc::new(Inner {
+                index: TablesIndex::new(&tables),
                 tables,
                 omnisharded: omnisharded_tables
                     .into_iter()
@@ -192,14 +244,23 @@ impl ShardedTables {
             return false;
         }
 
-        let named = self.tables().iter().any(|config| {
+        let matches = |config: &ShardedTable| {
             config.name.is_some()
                 && config.name_matches(table.name)
                 && config
                     .schema
                     .as_deref()
                     .is_none_or(|schema| table.schema == Some(schema))
-        });
+        };
+
+        let named = match &self.inner.index {
+            Some(index) => index
+                .by_name(table.name)
+                .iter()
+                .chain(&index.other)
+                .any(|position| matches(&self.inner.tables[*position])),
+            None => self.tables().iter().any(matches),
+        };
 
         if named {
             return true;
@@ -225,27 +286,45 @@ impl ShardedTables {
         // Only fully-qualified columns can be matched.
         let table = column.table()?;
 
-        for candidate in &self.inner.tables {
+        let matches = |candidate: &ShardedTable| {
             if let Some(table_name) = candidate.name.as_ref()
                 && !table.name_match(table_name)
                 && !candidate.name_matches(table.name)
             {
-                continue;
+                return false;
             }
 
             if let Some(schema_name) = candidate.schema.as_ref()
                 && let Some(schema) = table.schema()
                 && schema.name != schema_name
             {
-                continue;
+                return false;
             }
 
-            if column.name == candidate.column {
-                return Some(candidate);
-            }
-        }
+            column.name == candidate.column
+        };
 
-        None
+        let tables = &self.inner.tables;
+
+        let Some(index) = &self.inner.index else {
+            return tables.iter().find(|candidate| matches(candidate));
+        };
+
+        // First configured table that matches wins.
+        [
+            index.by_name(table.name),
+            table.alias.map_or(&[], |alias| index.by_name(alias)),
+            &index.other,
+        ]
+        .into_iter()
+        .filter_map(|positions| {
+            positions
+                .iter()
+                .copied()
+                .find(|position| matches(&tables[*position]))
+        })
+        .min()
+        .map(|position| &tables[position])
     }
 
     /// Sharded table config for a column, if the column is a sharding key.
@@ -269,9 +348,16 @@ impl ShardedTables {
         }
 
         // Column-only config: user explicitly wants any table with this column to be sharded
-        self.tables()
-            .iter()
-            .find(|table| table.name.is_none() && table.column == column.name)
+        match &self.inner.index {
+            Some(index) => index
+                .nameless
+                .get(column.name)
+                .map(|position| &self.inner.tables[*position]),
+            None => self
+                .tables()
+                .iter()
+                .find(|table| table.name.is_none() && table.column == column.name),
+        }
     }
 }
 
@@ -464,5 +550,95 @@ mod is_table_sharded_test {
         assert!(!is_sharded(&tables, table(None, "orders")));
         assert!(!is_sharded(&tables, table(Some("public"), "orders")));
         assert!(is_sharded(&tables, table(Some("tenants"), "invoices")));
+    }
+
+    /// Indexed lookups return the same tables as checking each one of them.
+    #[test]
+    fn test_index_matches_scan() {
+        let table =
+            |name: Option<&str>, prefix: bool, schema: Option<&str>, column: &str| ShardedTable {
+                name: name.map(String::from),
+                prefix,
+                schema: schema.map(String::from),
+                column: column.into(),
+                ..Default::default()
+            };
+
+        let mut configs = vec![];
+        for i in 0..MIN_INDEXED_TABLES {
+            configs.push(table(Some(&format!("table_{i}")), false, None, "id"));
+        }
+        configs.extend([
+            table(Some("users"), false, Some("private"), "id"),
+            table(Some("users"), false, None, "id"),
+            table(Some("users"), false, None, "email"),
+            table(Some("table_"), true, None, "id"),
+            table(None, false, None, "tenant_id"),
+            table(None, false, Some("private"), "tenant_id"),
+            table(None, false, None, "id"),
+            // Configured after a table that matches all of them.
+            table(Some("last"), false, None, "tenant_id"),
+            table(Some("last"), false, None, "key"),
+        ]);
+
+        let indexed = ShardedTables::from(configs.as_slice());
+        assert!(indexed.inner.index.is_some());
+
+        let scan = ShardedTables {
+            inner: Arc::new(Inner {
+                tables: configs,
+                ..Default::default()
+            }),
+        };
+
+        let position = |tables: &ShardedTables, found: Option<&ShardedTable>| {
+            found.and_then(|found| {
+                tables
+                    .tables()
+                    .iter()
+                    .position(|table| std::ptr::eq(table, found))
+            })
+        };
+
+        for name in ["table_0", "table_15", "table_99", "users", "last", "other"] {
+            for schema in [None, Some("private"), Some("public")] {
+                let table = Table {
+                    name,
+                    schema,
+                    alias: None,
+                };
+                assert_eq!(
+                    indexed.is_table_sharded(table, &Schema::default(), "pgdog", None),
+                    scan.is_table_sharded(table, &Schema::default(), "pgdog", None),
+                    "{table:?}"
+                );
+
+                for column in ["id", "email", "tenant_id", "key", "missing"] {
+                    for column in [
+                        Column {
+                            name: column,
+                            table: Some(name),
+                            schema,
+                        },
+                        Column {
+                            name: column,
+                            table: None,
+                            schema: None,
+                        },
+                    ] {
+                        assert_eq!(
+                            position(&indexed, indexed.get_table(column)),
+                            position(&scan, scan.get_table(column)),
+                            "{column:?}"
+                        );
+                        assert_eq!(
+                            position(&indexed, indexed.sharding_key(column)),
+                            position(&scan, scan.sharding_key(column)),
+                            "{column:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
