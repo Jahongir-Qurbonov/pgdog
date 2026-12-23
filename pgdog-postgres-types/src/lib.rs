@@ -35,7 +35,7 @@ pub use inet::Inet;
 pub use interface::{FromDataType, ToDataRowColumn};
 pub use interval::Interval;
 pub use money::Money;
-pub use numeric::Numeric;
+pub use numeric::{Numeric, NumericSortKey};
 pub use oid::Oid;
 pub use timestamp::Timestamp;
 pub use timestamptz::TimestampTz;

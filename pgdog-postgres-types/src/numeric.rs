@@ -8,6 +8,10 @@ use crate::Data;
 
 use super::*;
 
+mod sort_key;
+
+pub use sort_key::NumericSortKey;
+
 /// PostgreSQL's binary NUMERIC sign codes for non-finite values.
 const POSTGRES_NAN: u16 = 0xC000;
 const POSTGRES_POSITIVE_INFINITY: u16 = 0xD000;

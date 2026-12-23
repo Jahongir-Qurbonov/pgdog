@@ -20,7 +20,9 @@ use crate::{
     },
 };
 
-use pgdog_postgres_types::{DataType, Datum, Double, Float, FromDataType, Oid, Timestamp};
+use pgdog_postgres_types::{
+    DataType, Datum, Double, Float, FromDataType, NumericSortKey, Oid, Timestamp,
+};
 
 use crate::util::RowHasher;
 
@@ -327,6 +329,9 @@ impl RowOrder {
                 Float::decode(bytes, format).map(|value| SortKey::Double(Double(value.0.into())))
             }
             DataType::DoublePrecision => Double::decode(bytes, format).map(SortKey::Double),
+            DataType::Numeric => {
+                NumericSortKey::decode(bytes, format).map(|value| SortKey::Numeric(Box::new(value)))
+            }
             // Text, and types PgDog doesn't decode, are ordered by their bytes.
             DataType::Text | DataType::Other(_) => Ok(SortKey::Bytes),
             _ => Ok(SortKey::Decode),
@@ -357,6 +362,7 @@ impl RowOrder {
             (SortKey::Distance(_), SortKey::Distance(_)) => return Ordering::Equal,
             (SortKey::Int(a), SortKey::Int(b)) => a.cmp(b),
             (SortKey::Double(a), SortKey::Double(b)) => a.cmp(b),
+            (SortKey::Numeric(a), SortKey::Numeric(b)) => a.cmp(b),
             (SortKey::Bytes, SortKey::Bytes) => match column
                 .index()
                 .map(|index| (a_row.get_raw(index), b_row.get_raw(index)))
@@ -435,6 +441,8 @@ enum SortKey {
     Int(i64),
     /// Floats, with Postgres' order: NaN after all numbers.
     Double(Double),
+    /// NUMERIC of any size, with Postgres' order. Boxed to keep the key small.
+    Numeric(Box<NumericSortKey>),
     /// Ordered by the row's bytes of the column.
     Bytes,
     /// Distance to the query's vector, `None` when the value isn't a vector.
@@ -687,17 +695,12 @@ mod test {
                     row
                 })
                 .collect();
-            // Every value has its compact key, except types without one.
+            // Every value has its compact key.
             let order = RowOrder::new(&[OrderBy::Asc(1, Nulls::Default)], &decoder);
             for row in &rows {
                 let key = order.first_key(row, &decoder);
-                if matches!(key, SortKey::Null) {
-                    continue;
-                }
-                let compact = !matches!(key, SortKey::Decode);
-                assert_eq!(
-                    compact,
-                    field.type_oid != 1700,
+                assert!(
+                    !matches!(key, SortKey::Decode),
                     "{} {key:?}",
                     field.type_oid
                 );
@@ -1011,6 +1014,56 @@ mod test {
         let decimal = Decimal::from_str(value).unwrap();
         let numeric = Numeric::from(decimal);
         numeric.encode(Format::Binary).unwrap().to_vec()
+    }
+
+    fn sorted_text(field: Field, order_by: &[OrderBy], values: &[&str]) -> Vec<String> {
+        let mut buf = Buffer::default();
+        let decoder = Decoder::from(RowDescription::new(&[field]));
+
+        for value in values {
+            let mut dr = DataRow::new();
+            dr.add(*value);
+            buf.add(dr.message()).unwrap();
+        }
+
+        buf.sort(order_by, &decoder);
+        buf.buffer
+            .iter()
+            .map(|row| row.get_text(0).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn test_sort_buffer_numeric_larger_than_decimal() {
+        // More than 28 digits, can't be decoded into a decimal.
+        let huge = format!("5{}", "0".repeat(40));
+        let negative = format!("-{huge}");
+        // Rounded to the same decimal.
+        let long = "1.00000000000000000000000000000000000001";
+        let longer = "1.00000000000000000000000000000000000002";
+
+        let values = [&huge, "7", longer, &negative, "NaN", "-3", long];
+        let sorted = [&negative, "-3", long, longer, "7", &huge, "NaN"];
+
+        assert_eq!(
+            sorted_text(
+                Field::numeric("value"),
+                &[OrderBy::Asc(1, Nulls::Default)],
+                &values
+            ),
+            sorted
+        );
+
+        let mut reversed = sorted;
+        reversed.reverse();
+        assert_eq!(
+            sorted_text(
+                Field::numeric("value"),
+                &[OrderBy::Desc(1, Nulls::Default)],
+                &values
+            ),
+            reversed
+        );
     }
 
     #[test]
